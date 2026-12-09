@@ -1,13 +1,15 @@
 """Checks whether each run followed its workflow, using git history and test logs.
 
-For every runs/<condition>_<n>/ directory the git history of the copied workspace is
-replayed commit by commit: each commit is checked out into a temporary clone and the
-agent's own tests are run there. Results go to runs/<name>/process.json.
+For every data/<phase>/<task_id>/<condition>_<n>/ directory the git history of the copied
+workspace is replayed commit by commit: each commit is checked out into a temporary clone
+and the agent's own tests are run there. Condition and task come from run_meta.json.
+Results go to <run>/process.json.
 
-Usage: python scripts/check_process.py [run_name ...]
+Usage: python scripts/check_process.py [--phase calibration|main] [--task <task_id>] [run_name ...]
+(the phase can also be set with TDD_PILOT_PHASE; TDD_PILOT_DATA_DIR redirects the data root)
 """
+import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -16,8 +18,9 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
-RUNS_DIR = Path(os.environ.get("TDD_PILOT_RUNS_DIR", PROJECT_DIR / "runs"))
+import common
+
+PROJECT_DIR = common.PROJECT_DIR
 COMMIT_TYPE = re.compile(r"^\s*(red|green|refactor|impl|test|fix|chore)\s*:", re.IGNORECASE)
 PYTEST_TIMEOUT_SECONDS = 30
 
@@ -330,7 +333,10 @@ def transcript_cwd(run_dir):
 
 
 def check_run(run_dir):
-    condition = "test_after" if run_dir.name.startswith("test_after_") else "tdd"
+    meta = json.loads((run_dir / "run_meta.json").read_text(encoding="utf-8"))
+    condition = meta["condition"]
+    if condition not in common.CONDITIONS:
+        raise ValueError(f"{run_dir}: unknown condition {condition!r} in run_meta.json")
     repo = run_dir / "workspace"
     commits = load_commits(repo)
     testlog = load_testlog(run_dir)
@@ -358,6 +364,7 @@ def check_run(run_dir):
     violations = workflow.pop("violations") + transcript["violations"]
     return {
         "run": run_dir.name,
+        "task_id": meta.get("task_id"),
         "condition": condition,
         "num_commits": len(commits),
         "commits": [{"sha": c["sha"][:10], "type": c["type"], "subject": c["subject"], "files": c["files"]}
@@ -373,15 +380,22 @@ def check_run(run_dir):
     }
 
 
-def main(names):
-    run_dirs = [RUNS_DIR / n for n in names] if names else sorted(
-        p for p in RUNS_DIR.iterdir() if (p / "workspace" / ".git").exists())
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--phase")
+    parser.add_argument("--task")
+    parser.add_argument("names", nargs="*")
+    args = parser.parse_args(argv)
+    run_dirs = common.select_runs(common.require_phase(args.phase), args.task, args.names)
     for run_dir in run_dirs:
+        if not (run_dir / "run_meta.json").exists():
+            print(f"WARNING: {run_dir} has no run_meta.json, skipped", file=sys.stderr)
+            continue
         report = check_run(run_dir)
         (run_dir / "process.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         extra = (f", cycles {report['compliant_cycles']}/{report['num_cycles']} compliant"
                  if report["condition"] == "tdd" else "")
-        print(f"{run_dir.name}: {len(report['violations'])} violation(s), "
+        print(f"{report['task_id']}/{run_dir.name}: {len(report['violations'])} violation(s), "
               f"{len(report['warnings'])} warning(s){extra}")
 
 

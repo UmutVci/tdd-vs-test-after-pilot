@@ -11,3 +11,6 @@ runs_archive/
 
 # Console logs of the pilot (contain local paths; numbers are in results/report.md)
 results/*_console.log
+
+# Data of the main experiment and calibration (full transcripts, local paths)
+data/

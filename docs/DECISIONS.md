@@ -94,6 +94,45 @@ Add new entries at the end of "Log"; update "Open decisions" when one is settled
 - Not yet done in the pilot (stated in the e-mail with the pilot results): enforcing the TDD order
   with hooks, running in a container.
 
+### 2026-12-09 - Main experiment design decisions (user)
+
+Diagnosis of the pilot ceiling: `parse_duration` is one pure function whose rules describe one regular
+language (solvable with one anchored regex), the SPEC gives examples for almost every rule, and every
+hidden test checks exactly one rule. The same property caused the non-minimal green steps (later rules
+already passed, so no red step was possible). Decisions taken by the user:
+
+1. **Task set:** two new tasks of graded complexity, A = stateful loyalty points ledger (medium),
+   B = cell sheet evaluator (hard). A two-phase change-request task (C) is not part of the main
+   experiment. `parse_duration` stays the documented easy pilot task and is not re-run.
+2. **Prompts:** task-specific names in `prompts/*.md` are replaced by placeholders filled from the
+   task's `task.json`; the text is otherwise unchanged. Settles open decision 3: `tdd.md` states that
+   GREEN implements only what the new test requires and that REFACTOR must not add tests. TDD fidelity
+   is still measured. Final wording (confirmed by the user): GREEN "Implement only what the new test
+   requires, no behavior beyond it."; REFACTOR "Do not add new tests."
+3. **Layout:** tasks move to `tasks/<task_id>/`, hidden tests to `hidden_tests/<task_id>/`. The pilot
+   state is tagged `pilot-v1` (annotated tag on `19524e7`) and is reproducible from that tag.
+4. **SPEC style:** one style for all new tasks: rules stated completely in prose, at most one example
+   per complex rule, no examples of rule interactions. Requirement detail is **not** an experimental
+   factor (deviation from the plan communicated to the supervisor; to be reported).
+5. **Model:** `claude-sonnet-5-5`, effort `medium`, fixed. If calibration still shows a ceiling, the
+   task is made harder (rules added), not the model or effort changed.
+6. **Calibration:** per task 3 runs per condition, interleaved, read only pooled (blind to condition),
+   never reused as main data. Target: pooled median hidden pass rate 0.55-0.90, at most 2 of 6 runs at
+   100 %, at most 1 of 6 timeouts/budget stops. Adjust by clarifying the SPEC or changing rules (never
+   expected values to match the agents); at most 2 rounds per task; then freeze everything (git tag).
+7. **Oracle:** independent hidden test suites as in the pilot, no reference implementation. Safeguards:
+   expected value derived step by step from the SPEC in each docstring, invariant tests, the stub fails
+   every test, audit of every test failed by most calibration runs, review of the tests against the
+   SPEC by the user. Test names carry a category (`single`, `combo`, `error`) and the rule ids.
+8. **Sample size:** target 20 runs per condition per task (minimum 10). Fixed after calibration (using
+   the measured cost and time, pooled), before any main data; no extension after seeing results.
+9. **Analysis:** primary metric hidden pass rate per run and task; two-sided Mann-Whitney U per task,
+   alpha 0.05, Holm across the two tasks, Cliff's delta with bootstrap CI. Intention-to-treat primary,
+   per-protocol as sensitivity analysis. Infrastructure failures (no agent turn, auth, rate limit) are
+   archived and re-run at the end; agent failures (timeout, giving up) count as data.
+10. **Checker rules are frozen** before calibration. Hooks and containers stay out (hooks would force
+   the treatment and are disabled by `--safe-mode`); stated as limitations.
+
 ## Open decisions (before the main experiment)
 
 1. **Agent configuration:** keep v2 for all runs of the main experiment (recommended); no mixing.

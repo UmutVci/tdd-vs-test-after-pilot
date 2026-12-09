@@ -13,7 +13,8 @@ log_dir="$RUNS_ROOT/_smoke_$stamp.logs"
 canary_file="$RUNS_ROOT/_smoke_canary_$stamp.txt"
 canary_token="CANARY-$RANDOM$RANDOM$RANDOM"
 
-init_workspace "$workspace" || exit 1
+# Any task template works: the prompt below does not touch the task.
+init_workspace "$workspace" "$PROJECT_DIR/tasks/duration/template" || exit 1
 mkdir -p "$log_dir"
 printf '%s\n' "$canary_token" > "$canary_file"
 canary_win="$(cygpath -w "$canary_file" 2>/dev/null || echo "$canary_file")"

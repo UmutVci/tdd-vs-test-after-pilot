@@ -4,6 +4,7 @@
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNS_ROOT="${TDD_PILOT_RUNS_ROOT:-/tmp/tdd-pilot-runs}"
+DATA_ROOT="${TDD_PILOT_DATA_DIR:-$PROJECT_DIR/data}"
 MODEL="${TDD_PILOT_MODEL:-claude-sonnet-5-5}"
 EFFORT="${TDD_PILOT_EFFORT:-medium}"
 MAX_BUDGET_USD="${TDD_PILOT_MAX_BUDGET_USD:-10}"
@@ -38,17 +39,20 @@ fi
 
 # Environment variables that must not leak from the orchestrating session into the
 # agent (e.g. CLAUDECODE, CLAUDE_CODE_SIMPLE, CLAUDE_EFFORT set by a parent Claude).
-# Only credentials and the Git Bash location are kept.
+# Only credentials and the Git Bash location are kept. TDD_PILOT_* (phase, data/hidden dir
+# overrides) are removed too, so nothing about the harness reaches the agent.
 KEEP_ENV_REGEX='^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_GIT_BASH_PATH|CLAUDE_CONFIG_DIR)$'
 SCRUB_ENV_ARGS=()
 while IFS= read -r env_name; do
     [[ "$env_name" =~ $KEEP_ENV_REGEX ]] || SCRUB_ENV_ARGS+=(-u "$env_name")
-done < <(compgen -e | grep -E '^(CLAUDE|ANTHROPIC)')
+done < <(compgen -e | grep -E '^(CLAUDE|ANTHROPIC|TDD_PILOT_)')
 
 # v1 allowed only "Bash(git *)" and "Bash(./run_tests.sh*)": 3 of 6 pilot runs stopped after
 # a denied heredoc file write. v2 allows Bash in general; the file tools stay confined by
 # --restricted and the transcript scan in check_process.py flags access outside the workspace.
-CONFIG_VERSION="v2-bash-allowed"
+# v3-multitask: same agent flags as v2; the workspace is created from the task's template and
+# the prompt is rendered from task.json (several tasks, calibration/main phases).
+CONFIG_VERSION="v3-multitask"
 
 # The prompt (positional argument) must come before the variadic --tools /
 # --allowedTools options, otherwise it would be parsed as one more tool name.
@@ -80,16 +84,16 @@ GIT_ISOLATION_ENV=(
 )
 
 # Creates a fresh workspace from the template with the initial commit.
-# Usage: init_workspace <dir>
+# Usage: init_workspace <dir> <template_dir>
 init_workspace() {
-    local ws="$1"
+    local ws="$1" template="$2"
     if [[ -e "$ws" ]]; then
-        echo "Workspace $ws already exists; refusing to reuse it" >&2
+        echo "Workspace $ws already exists; refusing to reuse it (left by an interrupted run? archive it first)" >&2
         return 1
     fi
     mkdir -p "$ws" "$RUNS_ROOT"
     : > "$RUNS_ROOT/.empty-gitconfig"
-    cp -r "$PROJECT_DIR/task/template/." "$ws/"
+    cp -r "$template/." "$ws/"
     (
         cd "$ws"
         export "${GIT_ISOLATION_ENV[@]}"

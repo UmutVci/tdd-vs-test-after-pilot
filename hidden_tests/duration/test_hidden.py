@@ -4,16 +4,19 @@ Every test checks exactly one SPEC rule; the rule id (R1..R10) is the first toke
 of the docstring and is also part of the test name. Invalid inputs always expect
 ValueError (R9) and non-str inputs TypeError (R10).
 
-The module under test is loaded from the path in DURATION_MODULE_PATH
-(default: ./src/duration.py), so the tests do not depend on how the agent
-structured its imports.
+The module under test is loaded from the path in TASK_MODULE_PATH (set by
+scripts/evaluate.py; fallback DURATION_MODULE_PATH, default ./src/duration.py), so
+the tests do not depend on how the agent structured its imports.
 """
 import importlib.util
 import os
+import sys
 
 import pytest
 
-_MODULE_PATH = os.environ.get("DURATION_MODULE_PATH", os.path.join("src", "duration.py"))
+_MODULE_PATH = os.environ.get("TASK_MODULE_PATH") or os.environ.get(
+    "DURATION_MODULE_PATH", os.path.join("src", "duration.py"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(_MODULE_PATH)))
 _spec = importlib.util.spec_from_file_location("duration_under_test", _MODULE_PATH)
 _module = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_module)

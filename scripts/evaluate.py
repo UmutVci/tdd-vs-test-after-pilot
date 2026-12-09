@@ -1,14 +1,16 @@
 """Measures functional correctness of each run with the hidden test suite.
 
-For every runs/<condition>_<n>/ directory:
-- the final src/duration.py of the workspace is copied into a clean directory and
-  hidden_tests/test_hidden.py is run against it;
+For every data/<phase>/<task_id>/<condition>_<n>/ directory:
+- the final src/ directory of the workspace is copied into a clean directory and
+  hidden_tests/<task_id>/test_hidden.py is run against it; the path of the task's
+  module_file (tasks/<task_id>/task.json) is passed in TASK_MODULE_PATH;
 - the agent's own tests are run on a clean copy of the final workspace, with
   line and branch coverage of src/.
-Results go to runs/<name>/evaluation.json.
+Results go to <run>/evaluation.json (hidden tests per rule and per category).
 
-Usage: python scripts/evaluate.py [run_name ...]
+Usage: python scripts/evaluate.py [--phase calibration|main] [--task <task_id>] [run_name ...]
 """
+import argparse
 import json
 import os
 import re
@@ -19,11 +21,9 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
-RUNS_DIR = Path(os.environ.get("TDD_PILOT_RUNS_DIR", PROJECT_DIR / "runs"))
-HIDDEN_TESTS = PROJECT_DIR / "hidden_tests" / "test_hidden.py"
+import common
+
 PYTEST_TIMEOUT_SECONDS = 10
-RULE_IN_NAME = re.compile(r"test_(r\d+)_")
 
 
 def run_pytest(args, cwd, env=None):
@@ -51,41 +51,53 @@ def run_pytest(args, cwd, env=None):
     return exit_code, outcomes, output
 
 
-def evaluate_hidden(final_src):
+def evaluate_hidden(workspace, task):
+    hidden_tests = common.hidden_test_file(task["task_id"])
+    names = hidden_test_names(hidden_tests)
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        sys.exit(f"ERROR: duplicate hidden test names in {hidden_tests}: {', '.join(duplicates)}")
+    module_rel = Path(task["module_file"]).relative_to("src")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "src"
-        src_dir.mkdir()
-        if final_src.exists():
-            shutil.copy(final_src, src_dir / "duration.py")
-        shutil.copy(HIDDEN_TESTS, Path(tmp) / "test_hidden.py")
-        env = dict(os.environ, DURATION_MODULE_PATH=str(src_dir / "duration.py"))
+        if (workspace / "src").is_dir():
+            shutil.copytree(workspace / "src", src_dir, ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            src_dir.mkdir()
+        shutil.copy(hidden_tests, Path(tmp) / "test_hidden.py")
+        env = dict(os.environ, TASK_MODULE_PATH=str(src_dir / module_rel))
         exit_code, outcomes, output = run_pytest(["test_hidden.py"], tmp, env)
 
-    total = count_hidden_tests()
-    passed = sum(o == "passed" for o in outcomes.values())
-    per_rule = {}
-    for name in hidden_test_names():
-        rule = RULE_IN_NAME.match(name).group(1).upper()
-        bucket = per_rule.setdefault(rule, {"passed": 0, "total": 0})
-        bucket["total"] += 1
-        bucket["passed"] += outcomes.get(name) == "passed"
+    unmatched = sorted(n for n in names if n not in outcomes)
+    if unmatched:
+        print(f"WARNING: {len(unmatched)} hidden test name(s) without junit outcome (counted as failed): "
+              + ", ".join(unmatched[:5]) + (" ..." if len(unmatched) > 5 else ""), file=sys.stderr)
+    total = len(names)
+    passed = sum(outcomes.get(n) == "passed" for n in names)
+    per_rule, per_category = {}, {}
+    for name in names:
+        category, rules = common.parse_test_name(name)
+        ok = outcomes.get(name) == "passed"
+        buckets = [per_category.setdefault(category or "unknown", {"passed": 0, "total": 0})]
+        buckets += [per_rule.setdefault(rule, {"passed": 0, "total": 0}) for rule in rules]
+        for bucket in buckets:
+            bucket["total"] += 1
+            bucket["passed"] += ok
     return {
         "passed": passed,
         "total": total,
         "pass_rate": passed / total if total else 0.0,
         "exit_code": exit_code,
-        "per_rule": dict(sorted(per_rule.items(), key=lambda kv: int(kv[0][1:]))),
-        "failed_tests": sorted(n for n in hidden_test_names() if outcomes.get(n) != "passed"),
+        "per_rule": dict(sorted(per_rule.items(), key=lambda kv: common.rule_sort_key(kv[0]))),
+        "per_category": dict(sorted(per_category.items())),
+        "hidden_unmatched": unmatched,
+        "failed_tests": sorted(n for n in names if outcomes.get(n) != "passed"),
         "output_tail": output[-2000:] if passed < total else "",
     }
 
 
-def hidden_test_names():
-    return re.findall(r"^def (test_\w+)\(", HIDDEN_TESTS.read_text(encoding="utf-8"), re.MULTILINE)
-
-
-def count_hidden_tests():
-    return len(hidden_test_names())
+def hidden_test_names(path):
+    return re.findall(r"^\s*def (test_\w+)\(", path.read_text(encoding="utf-8"), re.MULTILINE)
 
 
 def evaluate_agent_tests(workspace):
@@ -116,19 +128,28 @@ def evaluate_agent_tests(workspace):
     }
 
 
-def main(names):
-    run_dirs = [RUNS_DIR / n for n in names] if names else sorted(
-        p for p in RUNS_DIR.iterdir() if (p / "workspace").is_dir())
-    for run_dir in run_dirs:
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--phase")
+    parser.add_argument("--task")
+    parser.add_argument("names", nargs="*")
+    args = parser.parse_args(argv)
+    for run_dir in common.select_runs(common.require_phase(args.phase), args.task, args.names):
+        if not (run_dir / "run_meta.json").exists():
+            print(f"WARNING: {run_dir} has no run_meta.json, skipped", file=sys.stderr)
+            continue
+        meta = json.loads((run_dir / "run_meta.json").read_text(encoding="utf-8"))
+        task = common.load_task(meta["task_id"])
         workspace = run_dir / "workspace"
         report = {
             "run": run_dir.name,
-            "hidden": evaluate_hidden(workspace / "src" / "duration.py"),
+            "task_id": task["task_id"],
+            "hidden": evaluate_hidden(workspace, task),
             "agent_tests": evaluate_agent_tests(workspace),
         }
         (run_dir / "evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         hidden, own = report["hidden"], report["agent_tests"]
-        print(f"{run_dir.name}: hidden {hidden['passed']}/{hidden['total']}, "
+        print(f"{task['task_id']}/{run_dir.name}: hidden {hidden['passed']}/{hidden['total']}, "
               f"agent tests {own['passed']}/{own['num_tests']} pass")
 
 

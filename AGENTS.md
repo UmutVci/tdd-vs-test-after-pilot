@@ -20,31 +20,36 @@ predefined test suite?
 Methodological reference agreed with the supervisor: Wohlin et al. (2024), *Experimentation in
 Software Engineering* (experiment planning and validity discussion).
 
-A coding agent (headless Claude Code) implements `parse_duration` (`task/SPEC.md`) under one of two
-workflows (`prompts/tdd.md`, `prompts/test_after.md`). The scripts check whether the agent followed its
+A coding agent (headless Claude Code) implements a task (`tasks/<task_id>/SPEC.md`; pilot task
+`parse_duration`, id `duration`) under one of two workflows (`prompts/tdd.md`, `prompts/test_after.md`). The scripts check whether the agent followed its
 workflow (git history + test logs) and measure correctness with hidden tests.
 
-Current status: the **pilot is finished** (6 runs, 3 per condition). Results are in
-`results/report.md`, `results/v2_rerun_report.md` and `results/assessment.md`. The next phase is
-preparing the main experiment (see "Open decisions" in `docs/DECISIONS.md`).
+Current status: the **pilot is finished** (6 runs, 3 per condition; tag `pilot-v1`). Results are in
+`results/report.md`, `results/v2_rerun_report.md` and `results/assessment.md`. The pipeline is now
+multi-task (config v3); the main experiment follows the decisions of 2026-12-09 in `docs/DECISIONS.md`.
 
 ## Your role: orchestrator, not solver (hard rules)
 
-1. **Never solve the task.** Do not write an implementation of `parse_duration`, not even partially,
-   as an example, in a test fixture, in a comment or in a scratch file. The only implementation in this
-   repository is the stub in `task/template/src/duration.py` (`raise NotImplementedError`).
+1. **Never solve a task.** Do not write an implementation of `parse_duration` or of any other task, not
+   even partially, as an example, in a test fixture, in a comment or in a scratch file. The only
+   implementations in this repository are the stubs in `tasks/<task_id>/template/src/` (they raise
+   `NotImplementedError`).
    To test the analysis scripts, use synthetic histories with unrelated code (e.g. a `VERSION = 1`
    constant) in a temporary directory outside the repository.
 2. **Agents under test are separate processes.** Every run is a new headless `claude -p` process
    started by `scripts/run_one.sh`. Never use your own subagents, Task tool or session to produce run
    data.
-3. **Verbatim files.** Do not edit `task/SPEC.md`, `task/template/SPEC.md` or `prompts/*.md` unless the
-   user explicitly decides to change the experiment design. The two SPEC files must stay identical.
-   Prompt = `common_header.md` + blank line + `tdd.md` or `test_after.md`.
+3. **Verbatim files.** Do not edit `tasks/<task_id>/SPEC.md`, `tasks/<task_id>/template/SPEC.md` or
+   `prompts/*.md` unless the user explicitly decides to change the experiment design. The two SPEC files
+   of a task must stay identical. Prompt = `common_header.md` + blank line + `tdd.md` or `test_after.md`,
+   with `{target}`, `{module_file}`, `{test_file}` filled from the task's `task.json` (nothing else differs).
 4. **Hidden tests stay hidden.** `hidden_tests/` must never be reachable from or mentioned to an agent
-   under test. Run workspaces live outside the project folder (`/tmp/tdd-pilot-runs/<run>/` in Git
-   Bash = `%LOCALAPPDATA%\Temp\tdd-pilot-runs`). Hidden tests may only test what `task/SPEC.md` states;
-   every test names its rule (R1-R10) in its name and docstring.
+   under test. `hidden_tests/<task_id>/` holds the tests of one task. Run workspaces live outside the
+   project folder (`/tmp/tdd-pilot-runs/<phase>/<task_id>/<run>/` in Git Bash =
+   `%LOCALAPPDATA%\Temp\tdd-pilot-runs`). Hidden tests may only test what the task's `SPEC.md` states;
+   every test names its rule ids (the rule ids of that task, e.g. R1-R10 for `duration`) and, for new
+   tasks, its category (`single`, `combo`, `error`) in its name and docstring. Hidden tests must be plain,
+   uniquely named functions (no `parametrize`): `evaluate.py` matches names from the source to junit results.
 5. **Do not guess CLI flags.** Before changing the agent invocation, run `claude --version` and
    `claude --help` for the installed version and use only listed flags. Document flags and version in
    `README.md`. (In 2.1.309 `--max-turns` is not listed; `--bare` accepts only `ANTHROPIC_API_KEY`.)
@@ -73,22 +78,26 @@ preparing the main experiment (see "Open decisions" in `docs/DECISIONS.md`).
 
 ```bash
 scripts/smoke_test.sh                 # configuration check, task-unrelated prompt (~$0.02)
-scripts/run_one.sh tdd 4              # one run -> runs/tdd_4/
-scripts/run_pilot.sh 3                # 3 runs per condition, interleaved, then the analysis
-.venv/Scripts/python scripts/check_process.py   # workflow compliance -> runs/<run>/process.json
-.venv/Scripts/python scripts/evaluate.py        # hidden tests + own tests/coverage -> runs/<run>/evaluation.json
-.venv/Scripts/python scripts/summarize.py       # results/summary.csv + results/report.md
+scripts/run_one.sh --render-prompt-only <task_id> tdd   # rendered prompt, no agent
+TDD_PILOT_PHASE=<calibration|main> scripts/run_one.sh <task_id> <tdd|test_after> <n>   # -> data/<phase>/<task_id>/<condition>_<n>/
+scripts/run_experiment.sh <phase> <runs_per_condition> <seed> <task_id>...   # schedule, runs, analysis
+.venv/Scripts/python scripts/check_process.py --phase <phase>   # workflow compliance -> <run>/process.json
+.venv/Scripts/python scripts/evaluate.py --phase <phase>        # hidden tests + own tests/coverage -> <run>/evaluation.json
+.venv/Scripts/python scripts/summarize.py --phase <phase>       # results/<phase>/summary.csv + report.md
+.venv/Scripts/python scripts/summarize.py --phase calibration --pooled   # blind: pooled numbers only
 ```
 
-`TDD_PILOT_RUNS_DIR` / `TDD_PILOT_RESULTS_DIR` redirect the analysis scripts (useful for synthetic test
-fixtures). Settings can be overridden with `TDD_PILOT_MODEL`, `TDD_PILOT_EFFORT`,
+`TDD_PILOT_DATA_DIR` / `TDD_PILOT_RESULTS_DIR` / `TDD_PILOT_TASKS_DIR` / `TDD_PILOT_HIDDEN_DIR` redirect
+the data, results, task and hidden test folders (useful for synthetic test fixtures). Calibration is read
+only pooled over both conditions (never open per-condition numbers). Settings can be overridden with `TDD_PILOT_MODEL`, `TDD_PILOT_EFFORT`,
 `TDD_PILOT_MAX_BUDGET_USD`, `TDD_PILOT_TIMEOUT_SECONDS`, `TDD_PILOT_RUNS_ROOT`.
 
 Run the smoke test after any change to `scripts/agent_config.sh` and before any data collection.
 
-## Agent configuration (current: v2)
+## Agent configuration (current: v3-multitask)
 
-Defined only in `scripts/agent_config.sh` (`CONFIG_VERSION="v2-bash-allowed"`):
+Defined only in `scripts/agent_config.sh` (`CONFIG_VERSION="v3-multitask"`; the agent flags are
+unchanged since v2, v3 only adds tasks and phases):
 model `claude-sonnet-5-5`, effort `medium`, `--output-format stream-json --verbose`, `--safe-mode`,
 `--restricted`, `--strict-mcp-config`, `--no-session-persistence`, `--disable-slash-commands`,
 `--tools "Bash,Read,Edit,Write,Glob,Grep"`, `--allowedTools Read Edit Write Glob Grep Bash`,
@@ -101,7 +110,7 @@ model `claude-sonnet-5-5`, effort `medium`, `--output-format stream-json --verbo
 
 ## Run data
 
-- `runs/` and `runs_archive/` are **not** in git (full transcripts with local paths and the user's
+- `data/` (new runs), `runs/` and `runs_archive/` (pilot) are **not** in git (full transcripts with local paths and the user's
   email in the agent context; copied workspaces with their own `.git`). Never commit or publish them.
 - Never overwrite or delete a run. `run_one.sh` refuses existing workspaces/output folders. Failed or
   superseded runs go to `runs_archive/<reason>/` (on Windows: copy, verify with `diff -rq`, then
