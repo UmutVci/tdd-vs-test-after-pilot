@@ -133,6 +133,15 @@ already passed, so no red step was possible). Decisions taken by the user:
 10. **Checker rules are frozen** before calibration. Hooks and containers stay out (hooks would force
    the treatment and are disabled by `--safe-mode`); stated as limitations.
 
+### 2026-12-09 - Setup committed, smoke test v3
+
+- Setup committed on branch `main-experiment-setup` (`f4f73d6`); not pushed.
+- The desktop app had updated the bundled CLI from 2.1.309 (pilot) to 2.1.335. All agent flags are
+  still listed in `claude --help` of 2.1.335; `--max-turns` is still absent. Smoke test with config
+  `v3-multitask` passed (commit + heredoc, `./run_tests.sh` log line, canary read denied and not
+  leaked, no MCP servers, only built-in plugins; 5 turns, $0.02). The CLI version must stay fixed
+  for calibration and main data (pin `CLAUDE_BIN`); every `run_meta.json` records it.
+
 ## Open decisions (before the main experiment)
 
 1. **Agent configuration:** keep v2 for all runs of the main experiment (recommended); no mixing.

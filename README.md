@@ -24,7 +24,7 @@ Working on this repository with an AI assistant: rules and boundaries are in `AG
 | Component | Version / value |
 |---|---|
 | OS | Windows 11, scripts run in Git Bash |
-| Claude Code CLI | `2.1.309 (Claude Code)` (copy bundled with the Claude desktop app, see below) |
+| Claude Code CLI | pilot: `2.1.309 (Claude Code)`; main experiment setup (config v3, smoke test 2026-12-09): `2.1.335 (Claude Code)`; copy bundled with the Claude desktop app, see below |
 | Python | 3.13.15 in `.venv` (created with `uv`) |
 | Python packages | see `requirements.txt` (pytest 9.2.0, pytest-cov 7.1.0, pytest-timeout 2.4.0) |
 
@@ -138,7 +138,7 @@ env -u <every CLAUDE*/ANTHROPIC* variable except credentials> \
   > transcript.jsonl 2> stderr.log < /dev/null
 ```
 
-All flags were taken from `claude --help` of version 2.1.309. Model, effort, budget and timeout
+All flags were taken from `claude --help` of version 2.1.309 and re-checked in 2.1.335 (all still listed; `--max-turns` still absent). Model, effort, budget and timeout
 can be overridden with `TDD_PILOT_MODEL`, `TDD_PILOT_EFFORT`, `TDD_PILOT_MAX_BUDGET_USD`,
 `TDD_PILOT_TIMEOUT_SECONDS`.
 
