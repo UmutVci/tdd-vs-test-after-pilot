@@ -2,11 +2,17 @@
 
 For every data/<phase>/<task_id>/<condition>_<n>/ directory:
 - the final src/ directory of the workspace is copied into a clean directory and
-  hidden_tests/<task_id>/test_hidden.py is run against it; the path of the task's
+  hidden_tests/<task_id>/test_hidden.py (the stage's hidden file) is run against it; the path of the task's
   module_file (tasks/<task_id>/task.json) is passed in TASK_MODULE_PATH;
 - the agent's own tests are run on a clean copy of the final workspace, with
   line and branch coverage of src/.
 Results go to <run>/evaluation.json (hidden tests per rule and per category).
+
+Multi-stage runs (run_meta.json has "stages"): the snapshot snapshots/stage<k>/ is evaluated against the
+hidden file of stage k (and the agent's tests on that snapshot); "hidden" and "agent_tests" on the top
+level are those of the last recorded stage, "stages" lists all of them. For infrastructure-failed or
+incomplete runs (common.run_incomplete) the top-level "hidden" and "agent_tests" only carry
+{"incomplete": true}: no final-stage result exists.
 
 Usage: python scripts/evaluate.py [--phase calibration|main] [--task <task_id>] [run_name ...]
 """
@@ -51,8 +57,8 @@ def run_pytest(args, cwd, env=None):
     return exit_code, outcomes, output
 
 
-def evaluate_hidden(workspace, task):
-    hidden_tests = common.hidden_test_file(task["task_id"])
+def evaluate_hidden(workspace, task, stage=1):
+    hidden_tests = common.hidden_test_file(task["task_id"], stage, task)
     names = hidden_test_names(hidden_tests)
     duplicates = sorted({n for n in names if names.count(n) > 1})
     if duplicates:
@@ -141,16 +147,34 @@ def main(argv):
         meta = json.loads((run_dir / "run_meta.json").read_text(encoding="utf-8"))
         task = common.load_task(meta["task_id"])
         workspace = run_dir / "workspace"
-        report = {
-            "run": run_dir.name,
-            "task_id": task["task_id"],
-            "hidden": evaluate_hidden(workspace, task),
-            "agent_tests": evaluate_agent_tests(workspace),
-        }
+        if meta.get("stages"):
+            stages = []
+            for stage in meta["stages"]:
+                snapshot = run_dir / "snapshots" / f"stage{stage['stage']}"
+                stages.append({"stage": stage["stage"],
+                               "hidden": evaluate_hidden(snapshot, task, stage["stage"]),
+                               "agent_tests": evaluate_agent_tests(snapshot)})
+            incomplete = common.run_incomplete(meta)
+            report = {"run": run_dir.name, "task_id": task["task_id"],
+                      "hidden": {"incomplete": True} if incomplete else stages[-1]["hidden"],
+                      "agent_tests": {"incomplete": True} if incomplete else stages[-1]["agent_tests"],
+                      "stages": stages}
+        else:
+            report = {
+                "run": run_dir.name,
+                "task_id": task["task_id"],
+                "hidden": evaluate_hidden(workspace, task),
+                "agent_tests": evaluate_agent_tests(workspace),
+            }
         (run_dir / "evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         hidden, own = report["hidden"], report["agent_tests"]
+        if hidden.get("incomplete"):
+            hidden = {"passed": "n/a", "total": "n/a"}
+            own = {"passed": "n/a", "num_tests": "n/a"}
+        per_stage = "".join(f" [s{st['stage']} {st['hidden']['passed']}/{st['hidden']['total']}]"
+                            for st in report.get("stages", []))
         print(f"{task['task_id']}/{run_dir.name}: hidden {hidden['passed']}/{hidden['total']}, "
-              f"agent tests {own['passed']}/{own['num_tests']} pass")
+              f"agent tests {own['passed']}/{own['num_tests']} pass{per_stage}")
 
 
 if __name__ == "__main__":

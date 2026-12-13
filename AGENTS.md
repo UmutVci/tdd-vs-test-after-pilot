@@ -43,6 +43,9 @@ multi-task (config v3); the main experiment follows the decisions of 2026-12-09 
    `prompts/*.md` unless the user explicitly decides to change the experiment design. The two SPEC files
    of a task must stay identical. Prompt = `common_header.md` + blank line + `tdd.md` or `test_after.md`,
    with `{target}`, `{module_file}`, `{test_file}` filled from the task's `task.json` (nothing else differs).
+   Change stages (k>1 of a multi-stage task such as `ledger_cr`): `change_header.md` + blank line +
+   `tdd_change.md` or `test_after_change.md`, with the same three placeholders plus `{change_file}`
+   (basename of the stage's `tasks/<task_id>/changes/` file). The `changes/CHANGE_*.md` files are verbatim too.
 4. **Hidden tests stay hidden.** `hidden_tests/` must never be reachable from or mentioned to an agent
    under test. `hidden_tests/<task_id>/` holds the tests of one task. Run workspaces live outside the
    project folder (`/tmp/tdd-pilot-runs/<phase>/<task_id>/<run>/` in Git Bash =
@@ -125,6 +128,12 @@ types; red without green; no cycle. Metric: `tests_never_red`. Warnings: not exa
 red, green without `src/` change or with `tests/` change, refactor not after green/refactor.
 Test-After violations: missing/late `impl:`, `impl:` without `src/` or with tests, tests before
 `impl:`, no `test:` commit, other commit types, tests executed before `impl:`.
+Multi-stage tasks: the rules are applied per stage segment (history split at the stage base commits, test log
+sliced by line counts; the orchestrator's `chore: add CHANGE_<n>.md` boundary commit is verified, not
+counted as an agent commit). Stage 1 uses the rules above unchanged. Single documented extension for TDD
+stages k>1: the red target is the added or changed tests (changed = test function AST differs from the
+parent commit), at least one must fail if there is any, and the new-test warning becomes "exactly one added
+or changed test"; `tests_never_red` counts added/changed tests per stage.
 Both: `hidden_tests` or project path in the transcript (violation), tool paths outside the workspace,
 uncommitted changes, rewritten history (test log HEADs missing from the final history) (warnings).
 

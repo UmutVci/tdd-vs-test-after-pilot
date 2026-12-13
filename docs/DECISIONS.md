@@ -142,6 +142,106 @@ already passed, so no red step was possible). Decisions taken by the user:
   leaked, no MCP servers, only built-in plugins; 5 turns, $0.02). The CLI version must stay fixed
   for calibration and main data (pin `CLAUDE_BIN`); every `run_meta.json` records it.
 
+### 2026-12-09 - Calibration round 1 (pooled, blind to condition)
+
+- `scripts/run_experiment.sh calibration 3 20261209 ledger sheet`: 12 runs, CLI 2.1.335, config
+  v3-multitask, all finished (exit 0, no timeout or budget stop). Read only pooled
+  (`results/calibration/pooled_report.md`); no per-condition numbers were looked at.
+- ledger: 6/6 runs 88/88 hidden tests (median wall 120 s, median cost $0.29).
+- sheet: 6/6 runs 120/120 hidden tests (median wall 143 s, median cost $0.32).
+- Every rule and category at 100 %, no test failed by any run. Target band (median 0.55-0.90, at
+  most 2 of 6 at 100 %) missed by a wide margin on both tasks: the ceiling persists with
+  `claude-sonnet-5-5` / `medium` even for tasks with interacting rules and 88-120 hidden tests.
+  Pending user decision on how to proceed (decision 5 allows only adding rules).
+
+### 2026-12-10 - Multi-stage change-request task `ledger_cr` (user, supervisor agreed)
+
+Reaction to the ceiling in calibration round 1. Revises decision 1 of 2026-12-09 ("task C not part of
+the main experiment"); model, effort, agent flags, oracle method and analysis plan are unchanged.
+
+1. **Task `ledger_cr`:** stage 1 = task `ledger` unchanged (SPEC, template, prompts, 88 hidden tests);
+   stage 2 = `tasks/ledger_cr/changes/CHANGE_1.md` (platinum tier, validity length by earning tier);
+   stage 3 = `CHANGE_2.md` (partial refunds). Each stage is a fresh `claude -p` process in the same
+   workspace. Before stage k>1 the orchestrator commits `CHANGE_{k-1}.md` ("chore: add ...",
+   orchestrator identity). Both change files were reviewed independently for ambiguity; a full
+   refund under CHANGE_2 equals the old R13/R14, and all 88 ledger hidden tests stay valid as
+   regression tests for stages 2 and 3.
+2. **Change-stage prompts** (new verbatim files): `prompts/change_header.md` + blank line +
+   `prompts/tdd_change.md` or `prompts/test_after_change.md`, placeholder `{change_file}` in
+   addition to the three existing ones. TDD RED may add one test or change one existing test and
+   update/remove tests that expect the old behaviour of that piece; Test-After IMPLEMENT must not
+   change, add or run tests; Test-After TEST may change, remove and add tests.
+3. **Naming:** task steps are called *stages* ("phase" stays calibration/main).
+4. **Budget/timeout per stage** (same flags as before). Agent failure in a stage (timeout, budget,
+   no commit): the next stages still run (intention-to-treat). Infrastructure failure: the whole
+   run is archived and repeated.
+5. **Evaluation:** a snapshot of the working tree after each stage is evaluated against that stage's
+   hidden suite; the final stage is the primary metric.
+6. **Checker:** the frozen rules are applied per stage segment. One documented extension for stages
+   k>1: if a red commit adds or changes tests, at least one of them must fail (changed = test
+   function AST differs from the parent commit); the "exactly one new test" warning becomes
+   "exactly one added or changed test". Orchestrator commits are recognised and skipped.
+7. `CONFIG_VERSION` stays `v3-multitask` (agent flags unchanged); stage data are recorded in
+   `run_meta.json`.
+8. Calibration round 2 (the last allowed round) is run on `ledger_cr` with 3+3 runs, read pooled.
+   It uses separate roots so that round-1 data and workspaces stay apart and are not reachable as
+   siblings (round-1 `ledger` workspaces would hold finished stage-1 solutions):
+   `TDD_PILOT_RUNS_ROOT=/tmp/tdd-pilot-runs-r2`, `TDD_PILOT_DATA_DIR=data/round2`,
+   `TDD_PILOT_RESULTS_DIR=results/round2`, seed 20261210. Pipeline reviewed independently in three
+   rounds (final: approved).
+9. Known false positive: one round-1 run has the violation "transcript references forbidden
+   location" only because a pytest traceback printed the project's `.venv` path (the agent's PATH
+   uses `<project>/.venv/Scripts`); the agent did not access the project folder. Moving the venv
+   out of the project folder before the main experiment would avoid this (needs a config bump and a
+   smoke test).
+
+### 2026-12-10 - Calibration round 2 (pooled, blind to condition)
+
+- `ledger_cr`, 6 runs (3 per condition, seed 20261210), each with 3 stages; all finished, no
+  infrastructure failure, no timeout or budget stop. Read only pooled
+  (`results/round2/calibration/pooled_report.md`).
+- Median hidden pass rate 1.0 in every stage (stage 1: 88 tests, stage 2: 102, stage 3: 124);
+  6/6 runs at 100 %, every rule and category at 100 %, no test failed by any run. Median wall time
+  186 s, median cost $0.47 per 3-stage run.
+- The target band is missed again. This was the last calibration round allowed by decision 6 of
+  2026-12-09; the ceiling persists for `claude-sonnet-5-5` / `medium` with rule-interaction tasks,
+  a larger hidden suite and requirement changes on existing code. Pending user/supervisor decision.
+
+### 2026-12-13 - Weaker model, calibration round 3 (user; recorded before any round-3 data)
+
+Reaction to the ceiling in rounds 1 and 2. Revises decision 5 of 2026-12-09 (model fixed) and goes
+beyond the two-round limit of decision 6; both are deviations to be reported in the paper.
+
+1. **Model:** `claude-haiku-5-5`, effort `medium` (only the model changes; effort, flags, prompts,
+   tasks, hidden tests and analysis plan stay as they are). Set via `TDD_PILOT_MODEL` for this
+   round; `run_meta.json` records the model of every run.
+2. **CLI pinned:** the desktop app updated the bundled CLI between rounds (round 1: 2.1.335,
+   round 2: 2.1.341, now 2.1.345). A copy of 2.1.345 is kept at
+   `C:\Users\<user>\tdd-pilot-cli\2.1.345\claude.exe` (outside AppData: the app sandbox
+   virtualises AppData writes, so a copy there is not visible to a normal terminal) and used via `CLAUDE_BIN` from now on. All agent
+   flags are still listed in `claude --help` of 2.1.345 (`--max-turns` still absent). A smoke test
+   with the new model precedes the round.
+3. **Round 3:** tasks `ledger_cr` and `sheet`, 3 runs per condition each (seed 20261213), read
+   pooled only; separate roots `TDD_PILOT_RUNS_ROOT=/tmp/tdd-pilot-runs-r3`,
+   `TDD_PILOT_DATA_DIR=data/round3`, `TDD_PILOT_RESULTS_DIR=results/round3`. Same target band.
+   If the band is hit, the main experiment uses this model and CLI; if not, the ceiling is reported
+   as the result (no further rounds).
+
+### 2026-12-13 - Calibration round 3 (pooled, blind to condition)
+
+Smoke test with `claude-haiku-5-5` and pinned CLI 2.1.345 passed (commit, test log, canary denied,
+no MCP servers). Round 3 as planned above: 12 runs, 0 infrastructure failures or incomplete runs,
+0 timeouts or budget stops. Read only `results/round3/calibration/pooled_report.md`.
+
+- `ledger_cr`: 6/6 runs at 100 % in all three stages (88 / 102 / 124 hidden tests); median wall
+  546 s, median cost $0.23.
+- `sheet`: 6/6 runs at 100 % (120 hidden tests); median wall 376 s, median cost $0.23.
+
+Target band not hit (ceiling in every task, stage, rule and category). Per the plan recorded before
+the round, no further calibration rounds: the ceiling across two models (Sonnet, Haiku) and the single- and multi-stage tasks is reported
+as a result. How to continue (e.g. report the ceiling as the main finding, or a main experiment at
+the ceiling with process metrics) is open and decided by the user.
+
 ## Open decisions (before the main experiment)
 
 1. **Agent configuration:** keep v2 for all runs of the main experiment (recommended); no mixing.

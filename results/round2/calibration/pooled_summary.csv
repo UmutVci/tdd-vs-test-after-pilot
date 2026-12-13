@@ -1,0 +1,2 @@
+task_id,phase,runs,median_hidden_pass_rate,min_hidden_pass_rate,max_hidden_pass_rate,runs_at_100_percent,runs_stopped_timeout_or_budget,median_wall_seconds,median_cost_usd,runs_infra_failure_or_incomplete,median_hidden_pass_rate_s1,median_hidden_pass_rate_s2,median_hidden_pass_rate_s3
+ledger_cr,calibration,6,1.0,1.0,1.0,6,0,185.5,0.465,0,1.0,1.0,1.0

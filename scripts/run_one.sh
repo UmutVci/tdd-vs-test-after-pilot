@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Runs one headless agent session.
+# Runs one headless agent session (one session per stage; most tasks have a single stage).
 # Usage: TDD_PILOT_PHASE=<calibration|main> scripts/run_one.sh <task_id> <tdd|test_after> <run_id>
-#        scripts/run_one.sh --render-prompt-only <task_id> <tdd|test_after>   (prints the prompt, no agent)
+#        scripts/run_one.sh --render-prompt-only <task_id> <tdd|test_after> [<stage>]   (prints the prompt, no agent)
 # Optional: TDD_PILOT_SCHEDULE_SLOT (recorded in run_meta.json), TDD_PILOT_DATA_DIR (data root).
+#
+# Multi-stage tasks (task.json "stages"): all stages run in ONE workspace. Before stage k>1 the
+# orchestrator copies tasks/<task>/changes/<change file> into the workspace root and commits only that
+# file ("chore: add <file>", identity tdd-pilot-orchestrator). Agent failures (timeout, budget stop, no
+# commit) do not stop the run; an infrastructure failure (no result event or 0 turns) does.
 set -euo pipefail
 
 scripts_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -15,13 +20,13 @@ fi
 
 usage() {
     echo "Usage: TDD_PILOT_PHASE=<calibration|main> $0 <task_id> <tdd|test_after> <run_id>" >&2
-    echo "       $0 --render-prompt-only <task_id> <tdd|test_after>" >&2
+    echo "       $0 --render-prompt-only <task_id> <tdd|test_after> [<stage>]" >&2
     exit 2
 }
 
 if [[ "${1:-}" == "--render-prompt-only" ]]; then
-    [[ $# -eq 3 ]] || usage
-    exec "$python_bin" "$scripts_dir/task_tool.py" render "$2" "$3"
+    [[ $# -eq 3 || $# -eq 4 ]] || usage
+    exec "$python_bin" "$scripts_dir/task_tool.py" render "${@:2}"
 fi
 
 [[ $# -eq 3 && "$2" =~ ^(tdd|test_after)$ && "$3" =~ ^[0-9]+$ && "$1" =~ ^[a-z][a-z0-9_]*$ ]] || usage
@@ -37,8 +42,8 @@ name="${condition}_${run_id}"
 
 # Same overrides as scripts/common.py / task_tool.py, so prompt, template, SPEC and hidden tests agree.
 task_dir="${TDD_PILOT_TASKS_DIR:-$project_dir/tasks}/$task_id"
-hidden_file="${TDD_PILOT_HIDDEN_DIR:-$project_dir/hidden_tests}/$task_id/test_hidden.py"
-for required in "$task_dir/task.json" "$task_dir/SPEC.md" "$task_dir/template" "$hidden_file"; do
+hidden_dir="${TDD_PILOT_HIDDEN_DIR:-$project_dir/hidden_tests}/$task_id"
+for required in "$task_dir/task.json" "$task_dir/SPEC.md" "$task_dir/template"; do
     if [[ ! -e "$required" ]]; then
         echo "Missing task file: $required" >&2
         exit 1
@@ -51,102 +56,174 @@ fi
 
 source "$scripts_dir/agent_config.sh"
 
+# Stage table (validates task.json) and existence of every stage's hidden test file.
+stage_change=()
+stage_hidden=()
+while read -r stage_index stage_change_file stage_hidden_file; do
+    stage_change[stage_index]="$stage_change_file"
+    stage_hidden[stage_index]="$hidden_dir/$stage_hidden_file"
+done < <("$PYTHON" "$scripts_dir/task_tool.py" stages "$task_id" | tr -d '\r')
+num_stages="${#stage_change[@]}"
+if [[ "$num_stages" -lt 1 ]]; then
+    echo "No stages found for task $task_id" >&2
+    exit 1
+fi
+"$PYTHON" "$scripts_dir/task_tool.py" check-hidden "$task_id"
+
 workspace="$RUNS_ROOT/$phase/$task_id/$name"
-log_dir="$workspace.logs"
 out_dir="$DATA_ROOT/$phase/$task_id/$name"
+# Logs, snapshots and the stage table are staged OUTSIDE the runs root (an agent must not find earlier
+# stages' transcripts or hidden/change file paths via ".."); they are copied to out_dir at the end.
+staging="$DATA_ROOT/.staging/$phase/$task_id/$name"
+log_dir="$staging/logs"
+stages_file="$staging/stages.tsv"
 if [[ -e "$out_dir" ]]; then
     echo "Output directory $out_dir already exists; refusing to overwrite it" >&2
     exit 1
 fi
+if [[ -e "$staging" ]]; then
+    echo "Staging directory $staging already exists (interrupted run?); archive it to runs_archive/ first (never delete a run)" >&2
+    exit 1
+fi
 
-# Render first: aborts (set -e) if a placeholder stays unrendered, before any workspace exists.
-prompt="$("$PYTHON" "$scripts_dir/task_tool.py" render "$task_id" "$condition")"
+# Render all prompts first: aborts (set -e) if a placeholder stays unrendered, before any workspace exists.
+stage_prompt=()
+for ((stage = 1; stage <= num_stages; stage++)); do
+    stage_prompt[stage]="$("$PYTHON" "$scripts_dir/task_tool.py" render "$task_id" "$condition" "$stage")"
+done
 init_workspace "$workspace" "$task_dir/template"
 mkdir -p "$log_dir"
-printf '%s\n' "$prompt" > "$log_dir/prompt.txt"
+if [[ "$num_stages" -gt 1 ]]; then
+    : > "$stages_file"
+fi
+
+# Orchestrator commit of a change file; only that file is committed (pathspec), other staged or
+# unstaged agent changes stay untouched. Hooks are disabled. Usage: commit_change_file <workspace> <source> <file>
+commit_change_file() {
+    # Called inside "if !", where set -e is inactive: every step is part of the && chain.
+    local ws="$1" source_file="$2" change="$3"
+    cp "$source_file" "$ws/$change" && (
+        cd "$ws" \
+        && export "${GIT_ISOLATION_ENV[@]}" \
+        && export GIT_AUTHOR_NAME=tdd-pilot-orchestrator GIT_AUTHOR_EMAIL=orchestrator@tdd-pilot.invalid \
+        && export GIT_COMMITTER_NAME=tdd-pilot-orchestrator GIT_COMMITTER_EMAIL=orchestrator@tdd-pilot.invalid \
+        && git add -- "$change" \
+        && git -c core.hooksPath=/dev/null commit --no-verify -q -m "chore: add $change" -- "$change"
+    )
+}
+
+# Native path for the TSV read by Python (Git Bash converts only arguments and environment variables).
+native_path() { cygpath -m "$1" 2>/dev/null || printf '%s\n' "$1"; }
+
+testlog_lines() {
+    local file="$workspace/.testlog/test_runs.jsonl"
+    if [[ -f "$file" ]]; then grep -c '' "$file" || true; else echo 0; fi
+}
 
 label="$phase/$task_id/$name"
-echo "[$label] workspace: $workspace"
-echo "[$label] starting agent ($MODEL, effort $EFFORT, budget \$$MAX_BUDGET_USD, timeout ${TIMEOUT_SECONDS}s)"
-started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-start_epoch="$(date +%s)"
+echo "[$label] workspace: $workspace ($num_stages stage(s))"
+infra_stage=""
+infra_reason=""
 agent_exit=0
-run_agent "$workspace" "$prompt" "$log_dir/transcript.jsonl" "$log_dir/stderr.log" || agent_exit=$?
-end_epoch="$(date +%s)"
-finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "[$label] agent finished with exit code $agent_exit after $((end_epoch - start_epoch))s"
+for ((stage = 1; stage <= num_stages; stage++)); do
+    if [[ "$num_stages" -eq 1 ]]; then suffix=""; else suffix="_stage$stage"; fi
+    change_file="${stage_change[stage]}"
+    if [[ "$stage" -gt 1 ]]; then
+        if [[ -e "$workspace/$change_file" ]] || git -C "$workspace" ls-files --error-unmatch -- "$change_file" >/dev/null 2>&1; then
+            infra_stage="$stage"
+            infra_reason="$change_file already exists in the workspace"
+            echo "[$label] ABORT: $infra_reason" >&2
+            break
+        fi
+        if ! commit_change_file "$workspace" "$task_dir/changes/$change_file" "$change_file"; then
+            infra_stage="$stage"
+            infra_reason="orchestrator commit of $change_file failed"
+            echo "[$label] ABORT: $infra_reason" >&2
+            break
+        fi
+    fi
+    printf '%s\n' "${stage_prompt[stage]}" > "$log_dir/prompt$suffix.txt"
+    if ! base_sha="$(git -C "$workspace" rev-parse HEAD 2>/dev/null)"; then
+        infra_stage="$stage"
+        infra_reason="git repository unusable before the stage (rev-parse HEAD failed)"
+        echo "[$label] ABORT: $infra_reason" >&2
+        break
+    fi
+    lines_before="$(testlog_lines)"
+
+    echo "[$label] stage $stage: starting agent ($MODEL, effort $EFFORT, budget \$$MAX_BUDGET_USD, timeout ${TIMEOUT_SECONDS}s)"
+    started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    start_epoch="$(date +%s)"
+    agent_exit=0
+    run_agent "$workspace" "${stage_prompt[stage]}" "$log_dir/transcript$suffix.jsonl" "$log_dir/stderr$suffix.log" || agent_exit=$?
+    end_epoch="$(date +%s)"
+    finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "[$label] stage $stage: agent finished with exit code $agent_exit after $((end_epoch - start_epoch))s"
+
+    if [[ "$num_stages" -gt 1 ]]; then
+        # Git or snapshot trouble after the stage (e.g. damaged .git): recorded as infrastructure failure.
+        post_stage_problem=""
+        end_sha="$(git -C "$workspace" rev-parse HEAD 2>/dev/null)" || { end_sha="unknown"; post_stage_problem="git repository unusable after the stage (rev-parse HEAD failed)"; }
+        git -C "$workspace" status --porcelain > "$log_dir/git_status_stage$stage.txt" 2>/dev/null || : > "$log_dir/git_status_stage$stage.txt"
+        snapshot="$log_dir/snapshots/stage$stage"
+        mkdir -p "$snapshot"
+        if ! { (cd "$workspace" && tar --exclude=./.git --exclude=./.testlog --exclude=__pycache__ --exclude=.pytest_cache -cf - .) \
+            | tar -xf - -C "$snapshot"; }; then
+            post_stage_problem="${post_stage_problem:-snapshot of the working tree failed}"
+        fi
+        change_path="-"
+        [[ "$change_file" == "-" ]] || change_path="$(native_path "$task_dir/changes/$change_file")"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$stage" "$change_file" "$change_path" "$(native_path "${stage_hidden[stage]}")" "$base_sha" "$end_sha" \
+            "$lines_before" "$(testlog_lines)" "$started_at" "$finished_at" "$((end_epoch - start_epoch))" "$agent_exit" \
+            >> "$stages_file"
+        if [[ -n "$post_stage_problem" ]]; then
+            infra_stage="$stage"
+            infra_reason="$post_stage_problem"
+            echo "[$label] ABORT: $infra_reason" >&2
+            break
+        fi
+        # Infrastructure failure: no result event or 0 turns (a timeout is an agent failure).
+        if [[ "$agent_exit" -ne 124 ]]; then
+            turns="$("$PYTHON" "$scripts_dir/write_run_meta.py" transcript-status "$log_dir/transcript$suffix.jsonl" | tr -d '\r')"
+            if [[ "$turns" == "none" || "$turns" == "0" ]]; then
+                infra_stage="$stage"
+                infra_reason="no result event or 0 turns (agent exit code $agent_exit)"
+                echo "[$label] ABORT: infrastructure failure in stage $stage: $infra_reason" >&2
+                break
+            fi
+        fi
+    fi
+done
 
 # Collect artefacts.
 mkdir -p "$out_dir"
-cp "$log_dir/prompt.txt" "$log_dir/transcript.jsonl" "$log_dir/stderr.log" "$out_dir/"
+cp -r "$log_dir/." "$out_dir/"
 if [[ -d "$workspace/.testlog" ]]; then
     cp -r "$workspace/.testlog" "$out_dir/testlog"
 else
     mkdir -p "$out_dir/testlog"
 fi
-git -C "$workspace" log --stat > "$out_dir/git_log_stat.txt"
-git -C "$workspace" status --porcelain > "$out_dir/git_status_final.txt"
+git -C "$workspace" log --stat > "$out_dir/git_log_stat.txt" 2>/dev/null || : > "$out_dir/git_log_stat.txt"
+git -C "$workspace" status --porcelain > "$out_dir/git_status_final.txt" 2>/dev/null || : > "$out_dir/git_status_final.txt"
 cp -r "$workspace" "$out_dir/workspace"
 
 claude_version="$("$CLAUDE_BIN" --version 2>/dev/null || echo unknown)"
+if [[ "$num_stages" -gt 1 ]]; then
+    export RUN_STAGES_FILE="$stages_file" RUN_NUM_STAGES="$num_stages" \
+        RUN_INFRA_FAILED_STAGE="$infra_stage" RUN_INFRA_FAILURE_REASON="$infra_reason"
+fi
 RUN_TASK_ID="$task_id" RUN_PHASE="$phase" RUN_CONDITION="$condition" RUN_ID="$run_id" \
 RUN_WORKSPACE="$workspace" RUN_MODEL="$MODEL" RUN_CONFIG_VERSION="$CONFIG_VERSION" RUN_EFFORT="$EFFORT" \
 RUN_MAX_BUDGET="$MAX_BUDGET_USD" RUN_TIMEOUT="$TIMEOUT_SECONDS" RUN_CLAUDE_VERSION="$claude_version" \
-RUN_STARTED="$started_at" RUN_FINISHED="$finished_at" RUN_WALL="$((end_epoch - start_epoch))" \
+RUN_STARTED="${started_at:-}" RUN_FINISHED="${finished_at:-}" RUN_WALL="$((${end_epoch:-0} - ${start_epoch:-0}))" \
 RUN_AGENT_EXIT="$agent_exit" RUN_SLOT="${TDD_PILOT_SCHEDULE_SLOT:-}" \
-RUN_SPEC_FILE="$task_dir/SPEC.md" RUN_HIDDEN_FILE="$hidden_file" \
-"$PYTHON" - "$out_dir" <<'PY'
-import hashlib
-import json
-import os
-import sys
-from pathlib import Path
-
-env = os.environ
-out = Path(sys.argv[1])
-
-
-def sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-result = None
-for line in (out / "transcript.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
-    try:
-        event = json.loads(line)
-    except json.JSONDecodeError:
-        continue
-    if event.get("type") == "result":
-        result = event
-
-agent_exit = int(env["RUN_AGENT_EXIT"])
-meta = {
-    "task_id": env["RUN_TASK_ID"],
-    "phase": env["RUN_PHASE"],
-    "condition": env["RUN_CONDITION"],
-    "run_id": env["RUN_ID"],
-    "schedule_slot": int(env["RUN_SLOT"]) if env["RUN_SLOT"].isdigit() else None,
-    "workspace": env["RUN_WORKSPACE"],
-    "model": env["RUN_MODEL"],
-    "config_version": env["RUN_CONFIG_VERSION"],
-    "effort": env["RUN_EFFORT"],
-    "max_budget_usd": float(env["RUN_MAX_BUDGET"]),
-    "timeout_seconds": int(env["RUN_TIMEOUT"]),
-    "claude_version": env["RUN_CLAUDE_VERSION"],
-    "started_at": env["RUN_STARTED"],
-    "finished_at": env["RUN_FINISHED"],
-    "wall_seconds": int(env["RUN_WALL"]),
-    "agent_exit_code": agent_exit,
-    "timed_out": agent_exit == 124,
-    "prompt_sha256": sha256(out / "prompt.txt"),
-    "spec_sha256": sha256(env["RUN_SPEC_FILE"]),
-    "hidden_tests_sha256": sha256(env["RUN_HIDDEN_FILE"]),
-    "result": None,
-}
-if result is not None:
-    meta["result"] = {k: result.get(k) for k in (
-        "subtype", "is_error", "duration_ms", "duration_api_ms", "num_turns",
-        "total_cost_usd", "terminal_reason", "stop_reason", "usage", "permission_denials")}
-(out / "run_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-PY
+RUN_SPEC_FILE="$task_dir/SPEC.md" RUN_HIDDEN_FILE="${stage_hidden[1]}" \
+"$PYTHON" "$scripts_dir/write_run_meta.py" meta "$out_dir"
+rm -rf "$staging"
+rmdir "$DATA_ROOT/.staging/$phase/$task_id" "$DATA_ROOT/.staging/$phase" "$DATA_ROOT/.staging" 2>/dev/null || true
 echo "[$label] artefacts copied to $out_dir"
+if [[ -n "$infra_stage" ]]; then
+    echo "[$label] infrastructure failure in stage $infra_stage; run_meta.json has infra_failure=true" >&2
+    exit 1
+fi

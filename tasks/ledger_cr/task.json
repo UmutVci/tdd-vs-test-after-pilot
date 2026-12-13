@@ -1,0 +1,13 @@
+{
+  "task_id": "ledger_cr",
+  "base_task": "ledger",
+  "target": "the class `PointsLedger`",
+  "module_file": "src/ledger.py",
+  "test_file": "tests/test_ledger.py",
+  "rule_ids": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"],
+  "stages": [
+    {"change_file": null, "hidden_tests": "test_stage1.py"},
+    {"change_file": "CHANGE_1.md", "hidden_tests": "test_stage2.py"},
+    {"change_file": "CHANGE_2.md", "hidden_tests": "test_stage3.py"}
+  ]
+}

@@ -44,7 +44,11 @@ tasks/<task_id>/task.json    task definition (schema below)
 tasks/<task_id>/SPEC.md      task specification (identical to tasks/<task_id>/template/SPEC.md)
 tasks/<task_id>/template/    start repository copied into every run workspace
 hidden_tests/<task_id>/test_hidden.py  independent evaluation tests, never visible to the agents
-prompts/                     common_header.md + tdd.md / test_after.md with {target}, {module_file}, {test_file}
+hidden_tests/<task_id>/test_stage<k>.py  hidden tests of stage k of a multi-stage task
+tasks/<task_id>/changes/CHANGE_<n>.md   change requests of a multi-stage task (copied into the workspace by run_one.sh)
+prompts/                     common_header.md + tdd.md / test_after.md with {target}, {module_file}, {test_file};
+                             change stages: change_header.md + tdd_change.md / test_after_change.md (+ {change_file})
+scripts/write_run_meta.py    run_meta.json writer and transcript classification (used by run_one.sh)
 scripts/agent_config.sh      shared settings: CLI flags, env scrubbing, workspace init
 scripts/run_one.sh           one run: scripts/run_one.sh <task_id> <tdd|test_after> <n>
 scripts/run_experiment.sh    schedule + all runs of a phase + analysis
@@ -86,10 +90,56 @@ reproducible from the git tag `pilot-v1`; `run_pilot.sh` was replaced by `script
 | `test_file` | file for the agent's own tests (under `tests/`); `{test_file}` |
 | `rule_ids` | rule ids of the SPEC (documentation; the per-rule results are derived from the hidden test names) |
 
+Optional multi-stage fields:
+
+| Field | Meaning |
+|---|---|
+| `stages` | list of `{"change_file": null \| "CHANGE_<n>.md", "hidden_tests": "<file>.py"}`; stage 1 has `change_file: null`, later stages name a file in `tasks/<task_id>/changes/`. Absent = one stage, no change file, hidden file `test_hidden.py` |
+| `base_task` | id of a task whose `SPEC.md`, `template/` and stage-1 hidden file must be byte-identical to this task's (`load_task` fails loudly otherwise) |
+
+Example (`ledger_cr`): `"base_task": "ledger"`, three stages with `test_stage1.py` (identical to the hidden
+tests of `ledger`), `CHANGE_1.md` / `test_stage2.py`, `CHANGE_2.md` / `test_stage3.py`.
+`load_task` validates the stages (existence of the change files, unique names); the existence of all hidden
+files is checked at run time by `task_tool.py check-hidden` (called by `run_one.sh`), so task definitions can
+be loaded while stage hidden files are still being written.
+
 A new task needs `task.json`, `SPEC.md` + `template/` (stub, `run_tests.sh`, `tests/__init__.py`) and
 `hidden_tests/<task_id>/test_hidden.py`. The prompts are rendered by `run_one.sh` (`scripts/task_tool.py render`);
 a leftover `{...}` placeholder aborts the run before anything starts. Print the rendered prompt without
-starting an agent: `scripts/run_one.sh --render-prompt-only <task_id> <tdd|test_after>`.
+starting an agent: `scripts/run_one.sh --render-prompt-only <task_id> <tdd|test_after> [<stage>]`.
+
+### Multi-stage tasks (stages)
+
+A task step is called a *stage* ("phase" stays calibration/main). `run_one.sh` runs all stages in ONE
+workspace, one fresh `claude -p` process per stage with unchanged flags; budget and timeout apply per
+stage. Stage 1 uses the prompt of a single-stage task. Stage k>1 uses `change_header.md` + blank line +
+`tdd_change.md` / `test_after_change.md` with `{target}`, `{module_file}`, `{test_file}` and
+`{change_file}` (basename, e.g. `CHANGE_1.md`). All prompts are rendered before the workspace is created.
+
+Before stage k>1 the orchestrator aborts if the change file already exists in the workspace, copies
+`tasks/<task_id>/changes/<file>` to the workspace root and commits only that file
+(`git -c core.hooksPath=/dev/null commit --no-verify -q -m "chore: add <file>" -- <file>`, identity
+`tdd-pilot-orchestrator <orchestrator@tdd-pilot.invalid>`); other staged or unstaged changes of the agent
+are not touched. After every stage the orchestrator records base/end commit, test log line counts and a
+snapshot of the working tree (without `.git`, `.testlog`, `__pycache__`, `.pytest_cache`).
+
+Failure policy: an agent failure in a stage (timeout, budget stop, no commit, error result) does not stop
+the run; the next stages still run (intention-to-treat). An infrastructure failure (no result event or 0
+turns in a non-timed-out stage, or a change file already present in the workspace) stops the run: the
+artefacts so far are written, `run_meta.json` has `infra_failure: true` and the failed stage, and
+`run_one.sh` exits non-zero; such a run is archived and repeated.
+
+During a run, logs, snapshots and the stage table are staged in `<data root>/.staging/...` (outside the
+runs root, so a later stage cannot find earlier transcripts or hidden/change file paths via `..`) and copied
+to the output folder at the end; the orchestrator commit failing counts as an infrastructure failure.
+
+Artefacts of a multi-stage run (single-stage runs are unchanged: `prompt.txt`, `transcript.jsonl`,
+`stderr.log`, no `stages` key): `prompt_stage<k>.txt`, `transcript_stage<k>.jsonl`, `stderr_stage<k>.log`,
+`git_status_stage<k>.txt`, `snapshots/stage<k>/`, plus the usual `git_log_stat.txt`, `git_status_final.txt`,
+`testlog/`, `workspace/`. `run_meta.json` has `stages` (per stage: `change_file`, `change_sha256`,
+`prompt_sha256`, `hidden_tests`, `hidden_tests_sha256`, `base_sha`, `end_sha`, `testlog_lines_before/after`,
+timestamps, `wall_seconds`, `agent_exit_code`, `timed_out`, `result`), `totals` (cost, turns, durations),
+the summed `wall_seconds`, `timed_out` (any stage), `infra_failure`, `infra_failed_stage`.
 
 Hidden tests must be plain, uniquely named functions (no `parametrize`, no duplicate names): names are
 read from the source and matched to junit results by name; unmatched names are counted as failed, printed
@@ -208,6 +258,23 @@ types, tests executed (log) on the template commit before `impl:`.
 Both: references to `hidden_tests` or the project path in the transcript are violations;
 uncommitted changes at the end are warnings.
 
+Multi-stage runs: the history is segmented by the stage `base_sha` values. Each boundary commit (the
+orchestrator commit that starts stage k>1) must have the orchestrator author/committer email, the subject
+`chore: add <change file>`, contain exactly the change file and follow the end of the previous stage
+(violation otherwise or if missing). Each segment starts at its base commit and is checked with the rules
+above, applied unchanged for stage 1, with the test log sliced by the recorded line counts; every stage
+transcript is scanned. The single documented extension for TDD stages k>1: the red target is the added
+tests plus the changed tests (a test function whose AST differs from the parent commit; comments,
+whitespace and formatting are ignored); a red commit is a violation if the target is non-empty and none of
+its tests fails, and the warning "not exactly one new test" becomes "expected exactly one added or changed
+test". `tests_never_red` counts, per stage, the added or changed tests that never failed in that segment (the
+outcomes at the boundary commit are ignored).
+Limitations of the AST-based "changed" detection: only test functions (including methods) are compared, so
+edits to helpers, fixtures, constants or imports are not detected as changed tests; a docstring edit counts
+as a change; a test moved to another file or renamed is treated as added (and the old one as removed).
+`process.json` has a `stages` list with one report per stage; the top-level violations and warnings carry a
+`stage` tag, and the top-level counters are sums over the stages.
+
 ## Evaluation (`evaluate.py`)
 
 - The whole final `src/` directory of the workspace is copied into a clean temporary folder and
@@ -216,6 +283,15 @@ uncommitted changes at the end are warnings.
   file path, independent of the agent's import style.
 - The agent's own tests are run on a clean copy of the final workspace with line and branch
   coverage of `src/`.
+- Multi-stage runs: the snapshot of each stage is evaluated against the hidden file of that stage (and the
+  agent's tests on that snapshot); `hidden` and `agent_tests` on the top level of `evaluation.json` are
+  those of the final stage (primary metric), `stages` has all of them. `summary.csv` gets the columns
+  `hidden_pass_rate_s<k>`, `process_compliant_s<k>`, `violations_s<k>`, `wall_seconds_s<k>`,
+  `cost_usd_s<k>`, `timed_out_s<k>`, `infra_failure_or_incomplete`; cost, turns and duration come from the
+  totals. For runs with an infrastructure failure or fewer recorded stages than planned there is no
+  final-stage result: the top-level `hidden` / `agent_tests` are `{"incomplete": true}` (pass rate n/a, not
+  part of the pooled pass-rate statistics) and the reports count them (`runs_infra_failure_or_incomplete`). The pooled files add
+  the median pass rate per stage; "stopped" is any stage with timeout or budget stop.
 
 ## Hidden tests
 

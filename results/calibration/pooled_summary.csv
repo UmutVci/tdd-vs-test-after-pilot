@@ -1,0 +1,3 @@
+task_id,phase,runs,median_hidden_pass_rate,min_hidden_pass_rate,max_hidden_pass_rate,runs_at_100_percent,runs_stopped_timeout_or_budget,median_wall_seconds,median_cost_usd
+ledger,calibration,6,1.0,1.0,1.0,6,0,120.0,0.287
+sheet,calibration,6,1.0,1.0,1.0,6,0,143.0,0.324
